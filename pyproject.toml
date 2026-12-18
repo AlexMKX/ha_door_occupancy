@@ -1,0 +1,81 @@
+[project]
+name = "ha-door-occupancy"
+version = "1.1.0"
+description = "Door Occupancy custom integration for Home Assistant"
+requires-python = ">=3.14.2,<3.15"
+
+[dependency-groups]
+dev = [
+    "mypy==2.5.0",
+    "mutmut==3.10.0",
+    "pytest==9.0.3",
+    "pytest-cov==7.1.0",
+    "pytest-deduplicate @ git+https://github.com/xor2003/pytest_deduplicate@ceeb48eab1d636f18814a479037c47d09cf3651c",
+    "pytest-homeassistant-custom-component==0.13.375",
+    "ruff==0.17.8",
+    "vulture==2.16",
+]
+
+[tool.uv]
+package = false
+# The fixture package pins older Core and SQLAlchemy versions; use the target
+# Core and let it choose SQLAlchemy (the tests do not use the recorder).
+override-dependencies = [
+    { package = { name = "pytest-homeassistant-custom-component" }, dependencies = ["homeassistant==2026.12.2", "sqlalchemy>=2.0.54"] },
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-p tests.ha_fixture_compat -p no:respx"
+
+[tool.ruff.lint]
+select = ["ALL"]
+ignore = [
+    "COM812", # Trailing commas are managed by the formatter.
+    "CPY001", # The project does not require per-file copyright headers.
+    "D203",   # Use D211: no blank line before a class docstring.
+    "D213",   # Use D212: begin a multiline docstring on the opening line.
+    "ISC001", # The formatter owns inline string concatenation.
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*.py" = [
+    "PLR2004", # Keep expected test values at the assertion.
+    "S101",    # Pytest assertions are the test's contract.
+]
+
+[tool.mypy]
+files = ["custom_components/door_occupancy", "tests"]
+strict = true
+enable_error_code = ["ignore-without-code"]
+
+[[tool.mypy.overrides]]
+module = "pytest_homeassistant_custom_component.common"
+ignore_missing_imports = true # The upstream test helpers do not ship a py.typed marker.
+
+[tool.vulture]
+paths = ["custom_components/door_occupancy", "tests"]
+ignore_decorators = ["@pytest.fixture"] # Pytest invokes fixtures by name.
+ignore_names = [
+    "async_setup_entry", # Core discovers the integration and platform entrypoints.
+    "async_unload_entry", # Core discovers the integration unload entrypoint.
+    "DoorOccupancyConfigFlow", # The flow metaclass registers the class.
+    "VERSION", # The flow manager reads the schema version.
+    "async_step_user", # Flow steps dispatch by name.
+    "async_step_init", # Flow steps dispatch by name.
+    "async_get_options_flow", # Core retrieves the options handler.
+    "_attr_unique_id", # Core's entity base class reads these attributes.
+    "_attr_name",
+    "_attr_extra_state_attributes",
+    "_attr_is_on",
+    "device_entry", # Core links device entries while registering entities.
+    "async_will_remove_from_hass", # Core calls the entity's teardown hook.
+    "disabled_by", # The typed registry update uses this keyword via **change.
+]
+
+[tool.mutmut]
+source_paths = ["custom_components/door_occupancy"]
+also_copy = ["tests", "pyproject.toml"]
+pytest_add_cli_args_test_selection = ["tests"]

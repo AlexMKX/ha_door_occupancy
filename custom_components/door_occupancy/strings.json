@@ -2,11 +2,13 @@
   "config": {
     "step": {
       "user": {
-        "title": "Door Occupancy Setup",
-        "description": "Configure discovery polling and occupancy pulse duration.",
+        "title": "Door Occupancy",
+        "description": "Create occupancy sensors automatically for doors and, optionally, locks and covers.",
         "data": {
-          "poll_interval": "Discovery interval (seconds)",
-          "occupancy_timeout": "Occupancy pulse duration (seconds)"
+          "occupancy_timeout": "Occupancy pulse duration (seconds)",
+          "include_covers": "Create occupancy sensors for covers",
+          "include_locks": "Create occupancy sensors for locks",
+          "door_trigger": "Door transitions that trigger occupancy"
         }
       }
     },
@@ -17,11 +19,21 @@
   "options": {
     "step": {
       "init": {
-        "title": "Door Occupancy Options",
+        "title": "Door Occupancy options",
         "data": {
-          "poll_interval": "Discovery interval (seconds)",
-          "occupancy_timeout": "Occupancy pulse duration (seconds)"
+          "occupancy_timeout": "Occupancy pulse duration (seconds)",
+          "include_covers": "Create occupancy sensors for covers",
+          "include_locks": "Create occupancy sensors for locks",
+          "door_trigger": "Door transitions that trigger occupancy"
         }
+      }
+    }
+  },
+  "selector": {
+    "door_trigger": {
+      "options": {
+        "opening": "Opening only",
+        "both": "Opening and closing"
       }
     }
   }
