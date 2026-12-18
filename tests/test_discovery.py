@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 import pytest
 from homeassistant.const import EVENT_STATE_CHANGED
+from homeassistant.core import callback
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity_platform import EntityPlatform
@@ -16,7 +17,7 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 from .conftest import DOOR, OCCUPANCY, advance, load, occupancy, set_door
 
 if TYPE_CHECKING:
-    from homeassistant.core import HomeAssistant
+    from homeassistant.core import Event, HomeAssistant
 
 
 class RegistryChange(TypedDict, total=False):
@@ -239,7 +240,10 @@ async def test_late_source_registration_preserves_occupancy_entity_id(
 
 
 async def test_retry_after_real_platform_registration_rejection(
-    hass: HomeAssistant, entry: MockConfigEntry, source: er.RegistryEntry
+    hass: HomeAssistant,
+    entry: MockConfigEntry,
+    source: er.RegistryEntry,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """The first transition after a conflict clears retries and pulses."""
     registry = er.async_get(hass)
@@ -254,6 +258,11 @@ async def test_retry_after_real_platform_registration_rejection(
     set_door(hass, "off")
     await load(hass, entry)
     assert occupancy(hass) == "unavailable"
+
+    caplog.clear()
+    hass.states.async_set(DOOR, "off", {"device_class": "door", "battery_level": 92})
+    await hass.async_block_till_done()
+    assert not [record for record in caplog.records if record.levelno >= logging.ERROR]
 
     hass.states.async_remove(saved.entity_id)
     set_door(hass, "on")
@@ -387,15 +396,14 @@ async def test_connection_only_device_is_linked_without_ownership(
     assert occupancy(hass, saved.entity_id) == "on"
 
 
-@pytest.mark.parametrize("has_source_device", [True, False])
+@pytest.mark.parametrize("source_device", ["foreign", "missing", "owned"])
 async def test_migrate_legacy_owned_device_without_losing_entity_settings(
     hass: HomeAssistant,
     entry: MockConfigEntry,
     source: er.RegistryEntry,
-    *,
-    has_source_device: bool,
+    source_device: str,
 ) -> None:
-    """Move helpers before removing the old device, even if the helper is disabled."""
+    """Keep the registry entry without relying on Core resurrecting it at discovery."""
     devices = dr.async_get(hass)
     registry = er.async_get(hass)
     identifiers = {("test_source", "front_door")}
@@ -403,7 +411,7 @@ async def test_migrate_legacy_owned_device_without_losing_entity_settings(
         config_entry_id=entry.entry_id, identifiers=identifiers
     )
     target_id = None
-    if has_source_device:
+    if source_device == "foreign":
         owner = MockConfigEntry(domain="test_source")
         owner.add_to_hass(hass)
         target = devices.async_get_or_create(
@@ -411,6 +419,10 @@ async def test_migrate_legacy_owned_device_without_losing_entity_settings(
         )
         target_id = target.id
         registry.async_update_entity(source.entity_id, device_id=target_id)
+    elif source_device == "owned":
+        registry.async_update_entity(source.entity_id, device_id=old_device.id)
+    else:
+        registry.async_remove(source.entity_id)
     legacy = registry.async_get_or_create(
         "binary_sensor",
         entry.domain,
@@ -418,13 +430,28 @@ async def test_migrate_legacy_owned_device_without_losing_entity_settings(
         config_entry=entry,
         suggested_object_id="hall_occupied",
         device_id=old_device.id,
-        disabled_by=None if has_source_device else er.RegistryEntryDisabler.USER,
+        disabled_by=er.RegistryEntryDisabler.USER
+        if source_device == "missing"
+        else None,
     )
     registry.async_update_entity(legacy.entity_id, name="Hall occupied")
-    set_door(hass, "off")
 
-    await load(hass, entry)
+    removed: set[str] = set()
 
+    @callback
+    def record_removal(event: Event[er.EventEntityRegistryUpdatedData]) -> None:
+        if event.data["action"] == "remove":
+            removed.add(event.data["entity_id"])
+
+    unsubscribe = hass.bus.async_listen(
+        er.EVENT_ENTITY_REGISTRY_UPDATED, record_removal
+    )
+    try:
+        await load(hass, entry)
+    finally:
+        unsubscribe()
+
+    assert legacy.entity_id not in removed
     assert dr.async_entries_for_config_entry(devices, entry.entry_id) == []
     assert devices.async_get(old_device.id) is None
     migrated = registry.async_get(legacy.entity_id)
@@ -432,11 +459,15 @@ async def test_migrate_legacy_owned_device_without_losing_entity_settings(
     assert migrated.id == legacy.id
     assert migrated.name == "Hall occupied"
     assert migrated.device_id == target_id
-    if has_source_device:
-        assert occupancy(hass, migrated.entity_id) == "off"
-    else:
+    assert hass.states.get(migrated.entity_id) is None
+
+    set_door(hass, "off")
+    await hass.async_block_till_done()
+    if source_device == "missing":
         assert migrated.disabled
         assert hass.states.get(migrated.entity_id) is None
+    else:
+        assert occupancy(hass, migrated.entity_id) == "off"
 
 
 async def test_unload_stops_discovery_and_removes_active_entities(

@@ -131,7 +131,7 @@ class DoorOccupancyManager:
             and new.domain in self._domains
             and (
                 new.entity_id in self._sensors
-                or new.entity_id in self._pending
+                or (new.entity_id in self._pending and old.state != new.state)
                 or self._eligibility_changed(old, new)
             )
         )
