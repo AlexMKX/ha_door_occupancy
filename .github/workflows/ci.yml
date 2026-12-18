@@ -61,7 +61,22 @@ jobs:
       - run: uv sync --locked
       - run: uv run --locked mutmut run --max-children 4
       - run: uv run --locked mutmut export-cicd-stats
+      - name: Require at least 90% of mutations to be killed
+        run: |
+          uv run --locked python - <<'PY'
+          import json
+          from pathlib import Path
+
+          stats = json.loads(Path("mutants/mutmut-cicd-stats.json").read_text())
+          killed, total = stats["killed"], stats["total"]
+          if not total:
+              raise SystemExit("No mutations were evaluated")
+          print(f"Mutation score: {killed / total:.2%} ({killed}/{total})")
+          if killed * 10 < total * 9:
+              raise SystemExit("Mutation score is below the 90% minimum")
+          PY
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
         with:
           name: mutation-results
           path: mutants/mutmut-cicd-stats.json

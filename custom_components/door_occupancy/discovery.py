@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from asyncio import Lock
+from re import fullmatch
 from typing import TYPE_CHECKING
 
 from homeassistant.const import EVENT_STATE_CHANGED, EntityStateAttribute
@@ -43,16 +44,14 @@ class DoorOccupancyManager:
     """Own the source listeners and the occupancy entities accepted by Core."""
 
     def __init__(self, hass: HomeAssistant, entry: DoorOccupancyConfigEntry) -> None:
-        """Read settings and remember registry IDs even while sources lack states."""
+        """Read settings and initialize per-entry discovery state."""
         self._hass = hass
         self._entry = entry
         self._registry = er.async_get(hass)
-        self._sources = {
-            source.entity_id: source.id
-            for source in self._registry.entities.values()
-            if source.domain in SOURCE_DOMAINS and source.platform != DOMAIN
-        }
         self._sensors: dict[str, DoorOccupancyBinarySensor] = {}
+        self._pending: set[str] = set()
+        # A removed or renamed entity can still have a stale state in Core.
+        self._retired: set[str] = set()
         self._platform: EntityPlatform | None = None
         self._lock = Lock()
         self._unsubs: list[Callable[[], None]] = []
@@ -65,6 +64,7 @@ class DoorOccupancyManager:
     async def async_start(self, platform: EntityPlatform) -> None:
         """Watch discovery events and reconcile sources already present at setup."""
         self._platform = platform
+        self._remove_orphans()
         hass = self._hass
         self._unsubs = [
             async_track_state_added_domain(
@@ -87,16 +87,14 @@ class DoorOccupancyManager:
 
     async def async_stop(self) -> None:
         """Unsubscribe and drain any in-flight reconciliation before platform unload."""
-        platform = self._platform
         self._platform = None
         for unsub in self._unsubs:
             unsub()
         async with self._lock:
-            if platform is not None:
-                for sensor in self._sensors.values():
-                    if platform.entities.get(sensor.entity_id) is sensor:
-                        await sensor.async_remove(force_remove=True)
+            self._unsubs.clear()
             self._sensors.clear()
+            self._pending.clear()
+            self._retired.clear()
 
     def _eligible(self, state: State, source: er.RegistryEntry | None) -> bool:
         if state.domain not in self._domains or state.attributes.get(
@@ -131,7 +129,11 @@ class DoorOccupancyManager:
             old is not None
             and new is not None
             and new.domain in self._domains
-            and (new.entity_id in self._sensors or self._eligibility_changed(old, new))
+            and (
+                new.entity_id in self._sensors
+                or new.entity_id in self._pending
+                or self._eligibility_changed(old, new)
+            )
         )
 
     @callback
@@ -147,10 +149,14 @@ class DoorOccupancyManager:
             and self._platform.entities.get(sensor.entity_id) is sensor
         ):
             sensor.async_source_changed(new.state)
+        elif new.entity_id in self._pending:
+            self._schedule_reconcile(new.entity_id, previous=old)
 
     @callback
     def _state_added_removed(self, event: Event[EventStateChangedData]) -> None:
-        self._schedule_reconcile(event.data["entity_id"])
+        entity_id = event.data["entity_id"]
+        self._retired.discard(entity_id)
+        self._schedule_reconcile(entity_id)
 
     @callback
     def _registry_changed(
@@ -161,58 +167,87 @@ class DoorOccupancyManager:
         if split_entity_id(entity_id)[0] not in SOURCE_DOMAINS:
             return
         if data["action"] == "update" and (old := data.get("old_entity_id")):
+            self._retire(old)
             self._schedule_reconcile(old)
-        self._schedule_reconcile(entity_id)
+        removed = data["action"] == "remove"
+        if removed:
+            self._retire(entity_id)
+        self._schedule_reconcile(entity_id, registry_removed=removed)
+
+    def _retire(self, entity_id: str) -> None:
+        if self._hass.states.get(entity_id) is not None:
+            self._retired.add(entity_id)
 
     @callback
-    def _schedule_reconcile(self, entity_id: str) -> None:
+    def _schedule_reconcile(
+        self,
+        entity_id: str,
+        *,
+        previous: State | None = None,
+        registry_removed: bool = False,
+    ) -> None:
         self._entry.async_create_task(
-            self._hass, self._reconcile(entity_id), "Discover source"
+            self._hass,
+            self._reconcile(
+                entity_id, previous=previous, registry_removed=registry_removed
+            ),
+            "Discover source",
         )
 
-    async def _reconcile(self, entity_id: str) -> None:
+    async def _reconcile(
+        self,
+        entity_id: str,
+        *,
+        previous: State | None = None,
+        registry_removed: bool = False,
+    ) -> None:
         """Match the live sensor to its source without discarding user settings."""
         async with self._lock:
             if (platform := self._platform) is None:
                 return
-            registry = self._registry
-            source = registry.async_get(entity_id)
+            self._pending.discard(entity_id)
+            source = self._registry.async_get(entity_id)
             if source is not None and source.platform == DOMAIN:
                 return
 
             state = self._hass.states.get(entity_id)
-            unique_id = self._sources.get(entity_id, entity_id)
+            unique_id = entity_id
             if source is not None:
-                unique_id = self._sources[entity_id] = source.id
+                self._retired.discard(entity_id)
+                unique_id = source.id
                 self._migrate_fallback(entity_id, unique_id)
-            deleted = source is None and unique_id != entity_id
-            if deleted or state is None or not self._eligible(state, source):
+            if (
+                state is None
+                or entity_id in self._retired
+                or not self._eligible(state, source)
+            ):
                 await self._remove_sensor(entity_id, platform)
-                if deleted:
-                    self._forget_deleted_source(entity_id, unique_id, state)
-                return
-
-            await self._ensure_sensor(state, unique_id, platform)
+            else:
+                await self._ensure_sensor(state, unique_id, platform, previous)
+            if registry_removed:
+                self._remove_orphans()
 
     async def _remove_sensor(self, entity_id: str, platform: EntityPlatform) -> None:
         sensor = self._sensors.pop(entity_id, None)
         if sensor is not None and platform.entities.get(sensor.entity_id) is sensor:
             await sensor.async_remove(force_remove=True)
 
-    def _forget_deleted_source(
-        self, entity_id: str, unique_id: str, state: State | None
-    ) -> None:
+    def _remove_orphans(self) -> None:
         registry = self._registry
-        # A rename also retires the old entity_id, but its UUID still exists.
-        if registry.entities.get_entry(unique_id) is None and (
-            saved_id := registry.async_get_entity_id(DOOR_DOMAIN, DOMAIN, unique_id)
-        ):
-            registry.async_remove(saved_id)
-        if state is None:
-            del self._sources[entity_id]
+        for helper in er.async_entries_for_config_entry(registry, self._entry.entry_id):
+            # HA registry IDs are 32 hex digits; fallback IDs contain a dot.
+            if (
+                fullmatch(r"[0-9a-f]{32}", helper.unique_id)
+                and registry.async_get(helper.unique_id) is None
+            ):
+                registry.async_remove(helper.entity_id)
 
     async def _ensure_sensor(
-        self, state: State, unique_id: str, platform: EntityPlatform
+        self,
+        state: State,
+        unique_id: str,
+        platform: EntityPlatform,
+        previous: State | None,
     ) -> None:
         entity_id = state.entity_id
         sensor = self._sensors.get(entity_id)
@@ -232,9 +267,19 @@ class DoorOccupancyManager:
         await self._remove_sensor(entity_id, platform)
         if self._platform is None:
             return
+        if (
+            (
+                saved_id := self._registry.async_get_entity_id(
+                    DOOR_DOMAIN, DOMAIN, unique_id
+                )
+            )
+            and (saved := self._registry.async_get(saved_id)) is not None
+            and saved.disabled
+        ):
+            return
         sensor = DoorOccupancyBinarySensor(
             self._hass,
-            source=state,
+            source=previous or state,
             unique_id=unique_id,
             occupancy_timeout=self._entry.data.get(
                 CONF_OCCUPANCY_TIMEOUT, DEFAULT_OCCUPANCY_TIMEOUT
@@ -246,6 +291,10 @@ class DoorOccupancyManager:
         await platform.async_add_entities([sensor])
         if platform.entities.get(sensor.entity_id) is sensor:
             self._sensors[entity_id] = sensor
+            if previous is not None:
+                sensor.async_source_changed(state.state)
+        else:
+            self._pending.add(entity_id)
 
     def _migrate_fallback(self, entity_id: str, unique_id: str) -> None:
         """Keep the existing helper if an unregistered source acquires a UUID."""

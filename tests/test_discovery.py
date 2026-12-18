@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import logging
 from typing import TYPE_CHECKING, TypedDict
+from unittest.mock import patch
 
 import pytest
 from homeassistant.const import EVENT_STATE_CHANGED
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.entity_platform import EntityPlatform
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from .conftest import DOOR, OCCUPANCY, advance, load, occupancy, set_door
@@ -239,7 +241,7 @@ async def test_late_source_registration_preserves_occupancy_entity_id(
 async def test_retry_after_real_platform_registration_rejection(
     hass: HomeAssistant, entry: MockConfigEntry, source: er.RegistryEntry
 ) -> None:
-    """An occupied registry entity_id only blocks that attempt, not future events."""
+    """The first transition after a conflict clears retries and pulses."""
     registry = er.async_get(hass)
     saved = registry.async_get_or_create(
         "binary_sensor",
@@ -254,9 +256,69 @@ async def test_retry_after_real_platform_registration_rejection(
     assert occupancy(hass) == "unavailable"
 
     hass.states.async_remove(saved.entity_id)
-    registry.async_update_entity(source.entity_id, name="Updated source")
+    set_door(hass, "on")
     await hass.async_block_till_done()
+    assert occupancy(hass) == "on"
+    await advance(hass, 15)
     assert occupancy(hass) == "off"
+
+
+async def test_startup_removes_helper_for_source_deleted_while_unloaded(
+    hass: HomeAssistant, entry: MockConfigEntry, source: er.RegistryEntry
+) -> None:
+    """Discard deleted UUID sources, but keep live UUID and registry-less helpers."""
+    set_door(hass, "off")
+    hass.states.async_set("lock.back", "locked")
+    await load(hass, entry)
+    registry = er.async_get(hass)
+    other_source = registry.async_get_or_create(
+        "lock", "test_source", "remote_lock", suggested_object_id="remote"
+    )
+    hass.states.async_set(other_source.entity_id, "locked")
+    await hass.async_block_till_done()
+    helpers = {
+        saved.unique_id: saved.entity_id
+        for saved in er.async_entries_for_config_entry(registry, entry.entry_id)
+    }
+
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    hass.states.async_remove(source.entity_id)
+    hass.states.async_remove(other_source.entity_id)
+    registry.async_remove(source.entity_id)
+    assert registry.async_get(helpers[source.id]) is not None
+
+    await load(hass, entry)
+    assert registry.async_get(helpers[source.id]) is None
+    assert registry.async_get(helpers[other_source.id]) is not None
+    assert registry.async_get(helpers["lock.back"]) is not None
+
+
+async def test_user_disabled_helper_is_not_submitted_for_addition(
+    hass: HomeAssistant, entry: MockConfigEntry, source: er.RegistryEntry
+) -> None:
+    """Don't hammer Core with add attempts for a user-disabled helper."""
+    disabled = er.async_get(hass).async_get_or_create(
+        "binary_sensor",
+        entry.domain,
+        source.id,
+        config_entry=entry,
+        suggested_object_id="hall_occupied",
+        disabled_by=er.RegistryEntryDisabler.USER,
+    )
+    set_door(hass, "off")
+    with patch.object(
+        EntityPlatform,
+        "async_add_entities",
+        autospec=True,
+        side_effect=EntityPlatform.async_add_entities,
+    ) as add:
+        await load(hass, entry)
+        set_door(hass, "on")
+        set_door(hass, "off")
+        await hass.async_block_till_done()
+
+    add.assert_not_called()
+    assert hass.states.get(disabled.entity_id) is None
 
 
 async def test_delete_late_registered_source_while_its_state_is_gone(
@@ -302,8 +364,10 @@ async def test_connection_only_device_is_linked_without_ownership(
 
     (saved,) = er.async_entries_for_config_entry(registry, entry.entry_id)
     assert saved.device_id == source.device_id
-    assert devices.async_get(device.id) == device
-    assert device.config_entry_id == owner.entry_id
+    linked_device = devices.async_get(device.id)
+    assert linked_device is not None
+    assert linked_device.config_entry_id == owner.entry_id
+    assert dr.async_entries_for_config_entry(devices, entry.entry_id) == []
     assert occupancy(hass, saved.entity_id) == "off"
 
     set_door(hass, "on")
@@ -323,6 +387,58 @@ async def test_connection_only_device_is_linked_without_ownership(
     assert occupancy(hass, saved.entity_id) == "on"
 
 
+@pytest.mark.parametrize("has_source_device", [True, False])
+async def test_migrate_legacy_owned_device_without_losing_entity_settings(
+    hass: HomeAssistant,
+    entry: MockConfigEntry,
+    source: er.RegistryEntry,
+    *,
+    has_source_device: bool,
+) -> None:
+    """Move helpers before removing the old device, even if the helper is disabled."""
+    devices = dr.async_get(hass)
+    registry = er.async_get(hass)
+    identifiers = {("test_source", "front_door")}
+    old_device = devices.async_get_or_create(
+        config_entry_id=entry.entry_id, identifiers=identifiers
+    )
+    target_id = None
+    if has_source_device:
+        owner = MockConfigEntry(domain="test_source")
+        owner.add_to_hass(hass)
+        target = devices.async_get_or_create(
+            config_entry_id=owner.entry_id, identifiers=identifiers
+        )
+        target_id = target.id
+        registry.async_update_entity(source.entity_id, device_id=target_id)
+    legacy = registry.async_get_or_create(
+        "binary_sensor",
+        entry.domain,
+        "binary_sensor_front_door_occupancy",
+        config_entry=entry,
+        suggested_object_id="hall_occupied",
+        device_id=old_device.id,
+        disabled_by=None if has_source_device else er.RegistryEntryDisabler.USER,
+    )
+    registry.async_update_entity(legacy.entity_id, name="Hall occupied")
+    set_door(hass, "off")
+
+    await load(hass, entry)
+
+    assert dr.async_entries_for_config_entry(devices, entry.entry_id) == []
+    assert devices.async_get(old_device.id) is None
+    migrated = registry.async_get(legacy.entity_id)
+    assert migrated is not None
+    assert migrated.id == legacy.id
+    assert migrated.name == "Hall occupied"
+    assert migrated.device_id == target_id
+    if has_source_device:
+        assert occupancy(hass, migrated.entity_id) == "off"
+    else:
+        assert migrated.disabled
+        assert hass.states.get(migrated.entity_id) is None
+
+
 async def test_unload_stops_discovery_and_removes_active_entities(
     hass: HomeAssistant, entry: MockConfigEntry
 ) -> None:
@@ -340,11 +456,11 @@ async def test_unload_stops_discovery_and_removes_active_entities(
     after = hass.bus.async_listeners()
     assert after.get(EVENT_STATE_CHANGED, 0) < before[EVENT_STATE_CHANGED]
     assert after.get(registry_events, 0) < before[registry_events]
-    assert hass.states.get(OCCUPANCY) is None
+    assert occupancy(hass) == "unavailable"
 
     hass.states.async_set("lock.back", "locked")
     set_door(hass, "off")
     set_door(hass, "on")
     await advance(hass, 15)
     assert hass.states.get("binary_sensor.lock_back_occupancy") is None
-    assert hass.states.get(OCCUPANCY) is None
+    assert occupancy(hass) == "unavailable"

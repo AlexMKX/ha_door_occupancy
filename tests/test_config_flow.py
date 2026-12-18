@@ -71,8 +71,8 @@ async def test_config_and_options_apply_without_restart(hass: HomeAssistant) -> 
     await hass.async_block_till_done()
     assert hass.states.get("binary_sensor.cover_new_occupancy") is None
     assert hass.states.get("binary_sensor.lock_new_occupancy") is None
-    assert hass.states.get("binary_sensor.cover_garage_occupancy") is None
-    assert hass.states.get("binary_sensor.lock_back_occupancy") is None
+    assert occupancy(hass, "binary_sensor.cover_garage_occupancy") == "unavailable"
+    assert occupancy(hass, "binary_sensor.lock_back_occupancy") == "unavailable"
 
     form = await options.async_init(entry.entry_id)
     schema = form["data_schema"]

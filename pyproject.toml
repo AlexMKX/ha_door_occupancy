@@ -1,6 +1,6 @@
 [project]
 name = "ha-door-occupancy"
-version = "1.1.0"
+version = "0.0.0" # Tooling only; the release version lives in manifest.json.
 description = "Door Occupancy custom integration for Home Assistant"
 requires-python = ">=3.14.2,<3.15"
 
@@ -20,6 +20,7 @@ dev = [
 package = false
 # The fixture package pins older Core and SQLAlchemy versions; use the target
 # Core and let it choose SQLAlchemy (the tests do not use the recorder).
+# shortcut: remove the override and re-lock when the fixture package pins HA 2026.12.x.
 override-dependencies = [
     { package = { name = "pytest-homeassistant-custom-component" }, dependencies = ["homeassistant==2026.12.2", "sqlalchemy>=2.0.54"] },
 ]
@@ -28,7 +29,7 @@ override-dependencies = [
 asyncio_mode = "auto"
 testpaths = ["tests"]
 pythonpath = ["."]
-addopts = "-p tests.ha_fixture_compat -p no:respx"
+addopts = "-p tests.ha_fixture_compat"
 
 [tool.ruff.lint]
 select = ["ALL"]
