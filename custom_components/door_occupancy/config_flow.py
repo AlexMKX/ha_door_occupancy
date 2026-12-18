@@ -1,79 +1,105 @@
-"""Config flow for the Door Occupancy integration."""
+"""Setup and options forms for Door Occupancy."""
 
 from __future__ import annotations
 
-import voluptuous as vol
+from typing import TYPE_CHECKING, Any, override
+
+import probatio
 from homeassistant import config_entries
 from homeassistant.core import callback
+from homeassistant.helpers import selector
 
 from .const import (
+    CONF_DOOR_TRIGGER,
+    CONF_INCLUDE_COVERS,
+    CONF_INCLUDE_LOCKS,
     CONF_OCCUPANCY_TIMEOUT,
-    CONF_POLL_INTERVAL,
+    DEFAULT_DOOR_TRIGGER,
+    DEFAULT_INCLUDE_COVERS,
+    DEFAULT_INCLUDE_LOCKS,
     DEFAULT_OCCUPANCY_TIMEOUT,
-    DEFAULT_POLL_INTERVAL,
     DOMAIN,
+    TRIGGER_BOTH,
+    TRIGGER_OPENING,
 )
 
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
-def _user_schema(
-    current_poll: int = DEFAULT_POLL_INTERVAL,
-    current_timeout: int = DEFAULT_OCCUPANCY_TIMEOUT,
-) -> vol.Schema:
-    return vol.Schema(
+    from homeassistant.config_entries import ConfigFlowResult
+
+
+def _schema(settings: Mapping[str, Any]) -> probatio.Schema:
+    return probatio.Schema(
         {
-            vol.Optional(CONF_POLL_INTERVAL, default=current_poll): vol.All(vol.Coerce(int), vol.Range(min=5, max=300)),
-            vol.Optional(CONF_OCCUPANCY_TIMEOUT, default=current_timeout): vol.All(
-                vol.Coerce(int), vol.Range(min=1, max=600)
+            probatio.Required(
+                CONF_OCCUPANCY_TIMEOUT,
+                default=settings.get(CONF_OCCUPANCY_TIMEOUT, DEFAULT_OCCUPANCY_TIMEOUT),
+            ): probatio.All(probatio.Coerce(int), probatio.Range(min=1, max=600)),
+            probatio.Required(
+                CONF_INCLUDE_COVERS,
+                default=settings.get(CONF_INCLUDE_COVERS, DEFAULT_INCLUDE_COVERS),
+            ): selector.BooleanSelector(),
+            probatio.Required(
+                CONF_INCLUDE_LOCKS,
+                default=settings.get(CONF_INCLUDE_LOCKS, DEFAULT_INCLUDE_LOCKS),
+            ): selector.BooleanSelector(),
+            probatio.Required(
+                CONF_DOOR_TRIGGER,
+                default=settings.get(CONF_DOOR_TRIGGER, DEFAULT_DOOR_TRIGGER),
+            ): selector.SelectSelector(
+                selector.SelectSelectorConfig(
+                    options=[TRIGGER_OPENING, TRIGGER_BOTH],
+                    translation_key=CONF_DOOR_TRIGGER,
+                    mode=selector.SelectSelectorMode.DROPDOWN,
+                )
             ),
         }
     )
 
 
 class DoorOccupancyConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
-    """Handle a config flow for Door Occupancy."""
+    """Handle the initial config flow for Door Occupancy."""
 
     VERSION = 1
 
-    async def async_step_user(self, user_input=None):
-        """Show the initial setup form and create the entry on submit."""
+    @override
+    async def async_step_user(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Show the settings form and create the entry on submit."""
         await self.async_set_unique_id(DOMAIN)
         self._abort_if_unique_id_configured()
 
         if user_input is not None:
-            return self.async_create_entry(
-                title="Door Occupancy",
-                data={
-                    CONF_POLL_INTERVAL: user_input.get(CONF_POLL_INTERVAL, DEFAULT_POLL_INTERVAL),
-                    CONF_OCCUPANCY_TIMEOUT: user_input.get(CONF_OCCUPANCY_TIMEOUT, DEFAULT_OCCUPANCY_TIMEOUT),
-                },
-            )
+            return self.async_create_entry(title="Door Occupancy", data=user_input)
 
-        return self.async_show_form(step_id="user", data_schema=_user_schema())
+        return self.async_show_form(step_id="user", data_schema=_schema({}))
 
     @staticmethod
     @callback
-    def async_get_options_flow(config_entry):
+    @override
+    def async_get_options_flow(
+        _config_entry: config_entries.ConfigEntry,
+    ) -> DoorOccupancyOptionsFlow:
+        """Return the options flow for an existing entry."""
         return DoorOccupancyOptionsFlow()
 
 
 class DoorOccupancyOptionsFlow(config_entries.OptionsFlow):
-    """Options flow allowing both values to be reconfigured."""
+    """Allow every setting to be changed after setup."""
 
-    async def async_step_init(self, user_input=None):
+    async def async_step_init(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Show the options form pre-filled from the entry; save on submit."""
         if user_input is not None:
-            new_data = dict(self.config_entry.data)
-            new_data[CONF_POLL_INTERVAL] = user_input[CONF_POLL_INTERVAL]
-            new_data[CONF_OCCUPANCY_TIMEOUT] = user_input[CONF_OCCUPANCY_TIMEOUT]
-            # TODO: call async_reload to apply new values to the running manager.
-            # Currently matches auto_off OptionsFlow pattern (data updated in-place,
-            # takes effect on next HA restart). Both integrations need this fixed.
-            self.hass.config_entries.async_update_entry(self.config_entry, data=new_data)
+            # Reuse config entry data; its update listener reloads the entry.
+            self.hass.config_entries.async_update_entry(
+                self.config_entry, data=user_input
+            )
             return self.async_create_entry(title="", data={})
 
         return self.async_show_form(
-            step_id="init",
-            data_schema=_user_schema(
-                current_poll=self.config_entry.data.get(CONF_POLL_INTERVAL, DEFAULT_POLL_INTERVAL),
-                current_timeout=self.config_entry.data.get(CONF_OCCUPANCY_TIMEOUT, DEFAULT_OCCUPANCY_TIMEOUT),
-            ),
+            step_id="init", data_schema=_schema(self.config_entry.data)
         )

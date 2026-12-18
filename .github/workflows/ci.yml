@@ -1,0 +1,98 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  UV_VERSION: "0.13.8"
+  UV_PYTHON: "3.14.4"
+
+jobs:
+  checks:
+    name: Lint, type check and test
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: true
+      - run: uv sync --locked
+      - run: uv run --locked ruff check .
+      - run: uv run --locked ruff format --check .
+      - run: uv run --locked mypy --strict
+      - run: uv run --locked vulture
+      - name: Test with coverage
+        run: >-
+          uv run --locked pytest
+          --cov=custom_components/door_occupancy --cov-report=term-missing
+          --cov-fail-under=95
+      - name: Detect duplicate tests
+        run: >-
+          uv run --locked pytest --deduplicate
+          --deduplicate-source=custom_components/door_occupancy
+          --deduplicate-json=deduplicate.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: test-deduplication
+          path: deduplicate.json
+
+  mutations:
+    name: Mutation tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: true
+      - run: uv sync --locked
+      - run: uv run --locked mutmut run --max-children 4
+      - run: uv run --locked mutmut export-cicd-stats
+      - name: Require at least 90% of mutations to be killed
+        run: |
+          uv run --locked python - <<'PY'
+          import json
+          from pathlib import Path
+
+          stats = json.loads(Path("mutants/mutmut-cicd-stats.json").read_text())
+          killed, total = stats["killed"], stats["total"]
+          if not total:
+              raise SystemExit("No mutations were evaluated")
+          print(f"Mutation score: {killed / total:.2%} ({killed}/{total})")
+          if killed * 10 < total * 9:
+              raise SystemExit("Mutation score is below the 90% minimum")
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: mutation-results
+          path: mutants/mutmut-cicd-stats.json
+          if-no-files-found: error
+
+  home-assistant:
+    name: Hassfest and HACS metadata
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: home-assistant/actions/hassfest@9e9565e68f5a70d874202871f4c4064d23814235
+      - uses: hacs/action@d556e736723344f83838d08488c983a15381059a # 22.5.0
+        with:
+          category: integration
+          comment: "false"
+          # This is a custom repository, with no upstream brand or license metadata.
+          ignore: brands license
